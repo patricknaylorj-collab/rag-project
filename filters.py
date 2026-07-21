@@ -54,8 +54,8 @@ def get_fallback_response():
         A string explaining why no answer was generated and what to try instead.
     """
     return (
-        "I couldn't find relevant information in the knowledge base for that question. "
-        "Try rephrasing your question, or ask about supported topics like "
+        "I couldn't find relevant information in the knowledge base for your question. "
+        "Try rephrasing your question, or ask about supported topics such as "
         "Python, machine learning, databases, APIs, or AI concepts."
     )
 
