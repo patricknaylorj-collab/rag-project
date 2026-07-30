@@ -159,13 +159,15 @@ def run_rag(query, conversation_history=None):
     query = sanitize_input(query)
 
     # ── Week 15: Rewrite query before retrieval for better embeddings ────────
+    # Keep the original user question for generation and conversation history;
+    # only the rewritten form is used for embedding / retrieval.
     history_context = ""
     if conversation_history and len(conversation_history) > 0:
         history_context = conversation_history.get_formatted_history()
-    query = rewrite_query(query, history_context)
+    retrieval_query = rewrite_query(query, history_context)
 
     # ── Week 10: Core Retrieval — already complete ───────────────────────────
-    documents, distances = retrieve_context(query)
+    documents, distances = retrieve_context(retrieval_query)
 
     # ── Week 14: Filter low-quality matches; fall back if none remain ───────
     documents, distances = filter_by_threshold(documents, distances, SIMILARITY_THRESHOLD)
