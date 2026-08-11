@@ -128,3 +128,20 @@ def generate_ids(documents):
         A list of ID strings like ["doc_0", "doc_1", ...].
     """
     return [f"doc_{i}" for i in range(len(documents))]
+
+
+def get_document_metadatas(documents=None):
+    """
+    Build compliance metadata for each knowledge-base document.
+
+    Sample docs are public educational content, but we still run them
+    through the same tagging path used for real ingest so labeling is
+    consistent. See compliance.py for the tag scheme.
+
+    Returns:
+        A list of metadata dicts aligned with get_documents() order.
+    """
+    from compliance import document_metadata_for_store
+
+    docs = documents if documents is not None else get_documents()
+    return document_metadata_for_store(docs)

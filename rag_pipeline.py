@@ -28,12 +28,20 @@ from config import (
 )
 from embeddings import embed_text, embed_documents
 from vector_store import add_documents, query_similar
-from data_loader import get_documents, generate_ids
+from data_loader import get_documents, generate_ids, get_document_metadatas
 from conversation import ConversationHistory
 from security import validate_input, sanitize_input
 from monitoring import check_hallucination, calculate_confidence
 from filters import filter_by_threshold, has_relevant_results, get_fallback_response, handle_api_error
 from workflow import rewrite_query
+from compliance import (
+    tag_text,
+    tag_documents,
+    redact_text,
+    safe_for_model,
+    safe_log,
+    summarize_tags,
+)
 
 _client = genai.Client(api_key=GEMINI_API_KEY)
 
@@ -47,11 +55,17 @@ def initialize_vector_store():
     """
     Load all sample documents, embed them, and store them in ChromaDB.
     Called once when the app starts. After this, the vector store is ready.
+
+    Documents are tagged with compliance metadata (sensitivity, data_type,
+    source) at ingest so retrieved results carry those labels.
     """
     documents = get_documents()
     ids = generate_ids(documents)
+    metadatas = get_document_metadatas(documents)
     embeddings = embed_documents(documents)
-    add_documents(documents, embeddings, ids)
+    add_documents(documents, embeddings, ids, metadatas=metadatas)
+    tag_summary = summarize_tags(tag_documents(documents, source="document"))
+    safe_log("Vector store initialized with %d docs; sensitivity counts=%s", len(documents), tag_summary)
     return len(documents)
 
 
@@ -65,25 +79,47 @@ def retrieve_context(query, n_results=TOP_K_RESULTS):
       3. "Closest" means most semantically similar — not just keyword matching
 
     Returns:
-        (documents, distances) — matched docs and their similarity distances.
+        (documents, distances, metadatas) — matched docs, similarity distances,
+        and compliance metadata for each doc (empty dicts if none stored).
         Lower distance = more similar to the query.
     """
     query_embedding = embed_text(query)
     results = query_similar(query_embedding, n_results)
     documents = results["documents"][0]
     distances = results["distances"][0]
-    return documents, distances
+    raw_metas = results.get("metadatas") or [[]]
+    metadatas = raw_metas[0] if raw_metas else [{} for _ in documents]
+    # Re-tag on retrieval so labels are present even if store metadata is sparse.
+    tagged = tag_documents(documents, source="retrieval")
+    for i, item in enumerate(tagged):
+        stored = metadatas[i] if i < len(metadatas) and metadatas[i] else {}
+        merged = {**item["metadata"], **{k: v for k, v in stored.items() if v}}
+        metadatas[i] = merged
+    return documents, distances, metadatas
 
 
-def generate_answer(query, context_docs, conversation_history=None):
+def generate_answer(query, context_docs, conversation_history=None, context_metadatas=None):
     """
     Generate an answer using Gemini with retrieved documents as context.
 
     The prompt includes the retrieved documents so Gemini's answer is
     grounded in our knowledge base rather than just its training data.
+
+    Sensitive spans in the user question (and any confidential context)
+    are redacted before the prompt is sent to the external model.
     """
+    # Redact sensitive user input at the model boundary (safe default).
+    safe_query = safe_for_model(query)
+
+    safe_docs = []
+    for i, doc in enumerate(context_docs):
+        meta = None
+        if context_metadatas and i < len(context_metadatas):
+            meta = context_metadatas[i]
+        safe_docs.append(safe_for_model(doc, meta))
+
     context = "\n\n".join(
-        [f"Document {i+1}: {doc}" for i, doc in enumerate(context_docs)]
+        [f"Document {i+1}: {doc}" for i, doc in enumerate(safe_docs)]
     )
 
     # ── Week 11 TODO ──────────────────────────────────────────────────────────
@@ -110,7 +146,7 @@ def generate_answer(query, context_docs, conversation_history=None):
 
 Context Documents:
 {context}{history_section}
-Current Question: {query}
+Current Question: {safe_query}
 
 Instructions:
 - Answer based primarily on the provided context documents
@@ -142,21 +178,34 @@ def run_rag(query, conversation_history=None):
       - "distances":  Similarity distances for each source
       - "confidence": A 0–1 confidence score
       - "grounding":  Hallucination check result
+      - "metadata":   Compliance tags for the query and sources
       - "error":      Error message (empty string if no error)
     """
 
+    # Tag user input as soon as it enters the pipeline.
+    tagged_query = tag_text(query, source="user_input")
+    safe_log(
+        "Received user query (sensitivity=%s, data_type=%s): %s",
+        tagged_query["metadata"]["sensitivity"],
+        tagged_query["metadata"]["data_type"],
+        query,
+    )
+
     is_valid, error_message = validate_input(query)
     if not is_valid:
+        safe_log("Rejected unsafe query: %s", error_message)
         return {
             "answer": error_message,
             "sources": [],
             "distances": [],
             "confidence": 0.0,
             "grounding": {},
+            "metadata": {"query": tagged_query["metadata"], "sources": []},
             "error": error_message,
         }
 
     query = sanitize_input(query)
+    tagged_query = tag_text(query, source="user_input")
 
     # ── Week 15: Rewrite query before retrieval for better embeddings ────────
     # Keep the original user question for generation and conversation history;
@@ -164,13 +213,31 @@ def run_rag(query, conversation_history=None):
     history_context = ""
     if conversation_history and len(conversation_history) > 0:
         history_context = conversation_history.get_formatted_history()
-    retrieval_query = rewrite_query(query, history_context)
+    # Redact history before rewrite so PII is not sent to the rewrite model.
+    safe_history = redact_text(history_context) if history_context else ""
+    retrieval_query = rewrite_query(safe_for_model(query), safe_history)
 
     # ── Week 10: Core Retrieval — already complete ───────────────────────────
-    documents, distances = retrieve_context(retrieval_query)
+    documents, distances, source_metadatas = retrieve_context(retrieval_query)
+    safe_log(
+        "Retrieved %d documents; sensitivity summary=%s",
+        len(documents),
+        summarize_tags(
+            [{"metadata": m} for m in source_metadatas]
+        ),
+    )
 
     # ── Week 14: Filter low-quality matches; fall back if none remain ───────
-    documents, distances = filter_by_threshold(documents, distances, SIMILARITY_THRESHOLD)
+    # Keep compliance metadata aligned with whichever docs pass the filter.
+    kept = [
+        (doc, dist, meta)
+        for doc, dist, meta in zip(documents, distances, source_metadatas)
+        if dist <= SIMILARITY_THRESHOLD
+    ]
+    if kept:
+        documents, distances, source_metadatas = map(list, zip(*kept))
+    else:
+        documents, distances, source_metadatas = [], [], []
     if not has_relevant_results(documents):
         return {
             "answer": get_fallback_response(),
@@ -178,14 +245,19 @@ def run_rag(query, conversation_history=None):
             "distances": [],
             "confidence": 0.0,
             "grounding": {"verdict": "N/A", "is_grounded": True, "warning": ""},
+            "metadata": {"query": tagged_query["metadata"], "sources": []},
             "error": "",
         }
 
     # ── Week 10: Core Generation — already complete ──────────────────────────
     # Week 14: wrap this in try/except and call handle_api_error(e) on failure
     try:
-        answer = generate_answer(query, documents, conversation_history)
+        answer = generate_answer(
+            query, documents, conversation_history, context_metadatas=source_metadatas
+        )
     except Exception as e:
+        # Redact before logging/displaying error details (safe default).
+        safe_log("Generation error: %s", redact_text(str(e)))
         error_message = handle_api_error(e)
         return {
             "answer": error_message,
@@ -193,8 +265,20 @@ def run_rag(query, conversation_history=None):
             "distances": distances,
             "confidence": 0.0,
             "grounding": {},
+            "metadata": {
+                "query": tagged_query["metadata"],
+                "sources": source_metadatas,
+            },
             "error": error_message,
         }
+
+    tagged_answer = tag_text(answer, source="model_output")
+    safe_log(
+        "Model output (sensitivity=%s, data_type=%s): %s",
+        tagged_answer["metadata"]["sensitivity"],
+        tagged_answer["metadata"]["data_type"],
+        answer,
+    )
 
     # Monitor response quality: confidence from retrieval distances +
     # LLM-as-judge hallucination check against the source documents.
@@ -222,6 +306,11 @@ def run_rag(query, conversation_history=None):
         "distances": distances,
         "confidence": confidence,
         "grounding": grounding,
+        "metadata": {
+            "query": tagged_query["metadata"],
+            "sources": source_metadatas,
+            "answer": tagged_answer["metadata"],
+        },
         "error": "",
     }
 
@@ -257,10 +346,21 @@ def get_feature_status():
     # Week 15: hard to auto-detect without an API call — check manually
     week15 = None  # None = "check manually"
 
+    # Week 18: compliance module exposes tagging + redaction helpers
+    from compliance import classify_text, redact_text
+
+    sample = classify_text("Contact me at alice@example.com")
+    redacted = redact_text("Contact me at alice@example.com")
+    week18 = (
+        sample.get("data_type") == "PII"
+        and "[REDACTED_EMAIL]" in redacted
+    )
+
     return {
         "Week 11 — Conversation context": week11,
         "Week 12 — Input security": week12,
         "Week 13 — Hallucination monitoring": week13,
         "Week 14 — Filtering & fallbacks": week14,
         "Week 15 — Query rewriting": week15,
+        "Week 18 — Metadata tagging & redaction": week18,
     }

@@ -33,7 +33,7 @@ def get_or_create_collection():
     return _client.get_or_create_collection(name=COLLECTION_NAME)
 
 
-def add_documents(documents, embeddings, ids):
+def add_documents(documents, embeddings, ids, metadatas=None):
     """
     Add documents and their embeddings to the vector database.
 
@@ -41,13 +41,18 @@ def add_documents(documents, embeddings, ids):
         documents:  A list of the original text strings.
         embeddings: A list of embedding vectors (one per document).
         ids:        A list of unique ID strings (one per document).
+        metadatas:  Optional list of metadata dicts (e.g. sensitivity tags).
+                    When provided, each entry is stored with its document.
     """
     collection = get_or_create_collection()
-    collection.add(
-        documents=documents,
-        embeddings=embeddings,
-        ids=ids,
-    )
+    add_kwargs = {
+        "documents": documents,
+        "embeddings": embeddings,
+        "ids": ids,
+    }
+    if metadatas is not None:
+        add_kwargs["metadatas"] = metadatas
+    collection.add(**add_kwargs)
 
 
 def query_similar(query_embedding, n_results):
@@ -63,7 +68,8 @@ def query_similar(query_embedding, n_results):
         n_results:       How many similar documents to return.
 
     Returns:
-        A dictionary with keys "documents", "distances", and "ids".
+        A dictionary with keys "documents", "distances", "ids", and
+        "metadatas" (when documents were stored with metadata).
         Each value is a list of lists (one inner list per query submitted).
         We only submit one query at a time, so we'll access index [0].
     """
@@ -71,5 +77,6 @@ def query_similar(query_embedding, n_results):
     results = collection.query(
         query_embeddings=[query_embedding],
         n_results=n_results,
+        include=["documents", "distances", "metadatas"],
     )
     return results

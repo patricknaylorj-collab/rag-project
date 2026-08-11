@@ -83,7 +83,10 @@ def handle_api_error(error):
             "Please check that your GEMINI_API_KEY in the .env file is correct."
         )
     else:
+        from compliance import redact_text
+
+        safe_detail = redact_text(str(error)[:100])
         return (
             "An unexpected error occurred while generating a response. "
-            f"Please try again. (Error: {str(error)[:100]})"
+            f"Please try again. (Error: {safe_detail})"
         )
