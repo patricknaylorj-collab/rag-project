@@ -1,6 +1,6 @@
 # RAG Learning App
 
-A Retrieval-Augmented Generation (RAG) application built with Python, ChromaDB, SentenceTransformers, and Google Gemini. You'll build this incrementally over Weeks 10–15, with Week 18 adding compliance-aware metadata tagging and redaction.
+A Retrieval-Augmented Generation (RAG) application built with Python, ChromaDB, SentenceTransformers, and Google Gemini. You'll build this incrementally over Weeks 10–15, with Week 18 adding compliance-aware metadata tagging and redaction, and Week 19 adding automated tests and CI.
 
 ## What This App Does
 
@@ -113,6 +113,45 @@ Update this checklist as you complete each week's assignment.
 - [x] Week 14 — Implemented filtering and fallbacks
 - [x] Week 15 — Implemented multi-step AI workflows
 - [x] Week 18 — Metadata tagging and automated redaction
+- [x] Week 19 — Automated testing and CI/CD
+
+---
+
+## Testing & CI (Week 19)
+
+Automated tests help catch regressions before they reach production—especially for safety and compliance logic that must keep working as the app evolves.
+
+### What we test
+
+Unit tests in `tests/test_basic.py` cover **deterministic, local-only** helpers:
+
+| Area | Examples | Why it matters |
+|------|----------|----------------|
+| **Redaction** (`compliance.redact_text`) | Emails, SSNs, phones, API-key-like secrets are masked | Safety-critical: raw personal data must not leak into logs or model prompts |
+| **Classification / tagging** (`classify_text`, `tag_text`) | Email text tagged as confidential PII | Downstream controls depend on correct metadata |
+| **Model boundary** (`safe_for_model`) | Sensitive text is redacted before an optional LLM call | Prevents sending raw PII to external APIs |
+| **Input security** (`validate_input`, `sanitize_input`) | Prompt-injection phrases blocked; whitespace trimmed | Boundary checks stay in place |
+
+Run tests locally from the project root (with your venv activated):
+
+```bash
+pytest
+```
+
+### Why these tests matter
+
+If redaction or validation is accidentally removed or broken, these tests fail. That gives confidence that compliance-aware behavior still holds when code changes.
+
+### What is intentionally not tested
+
+- Live Gemini API calls and end-to-end RAG generation
+- ChromaDB / embedding model behavior (heavy, environment-dependent)
+- Streamlit UI flows
+- Perfect PII detection (heuristic patterns only; novel formats are out of scope)
+
+### Continuous integration
+
+GitHub Actions (`.github/workflows/tests.yml`) runs `pytest` on every push and pull request after installing `requirements.txt`.
 
 ---
 
